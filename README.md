@@ -22,12 +22,15 @@ dismiss, death, logout, teleport, or owner-validation cleanup.
 
 ## Commands
 
+- `.cs` summons the character's follower.
+- `.cd` dismisses the character's follower.
 - `.compainion` displays concise usage help.
 - `.compainion summon` summons the character's follower.
 - `.compainion dismiss` dismisses the character's follower.
 
-These commands are available to ordinary in-world players and are unavailable
-from the server console.
+The short and long forms use the same summon and dismiss handlers. All commands
+are available to ordinary in-world players and are unavailable from the server
+console.
 
 ## Database
 

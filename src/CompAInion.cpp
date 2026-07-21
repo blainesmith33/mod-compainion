@@ -313,7 +313,9 @@ public:
 
         static ChatCommandTable commandTable =
         {
-            { "compainion", compainionCommands }
+            { "compainion", compainionCommands },
+            { "cs", HandleSummonCommand, SEC_PLAYER, Console::No },
+            { "cd", HandleDismissCommand, SEC_PLAYER, Console::No }
         };
 
         return commandTable;
