@@ -1,0 +1,17 @@
+#
+# Copyright (C) 2016+ AzerothCore <www.azerothcore.org>, released under GNU AGPL v3 license: https://github.com/azerothcore/azerothcore-wotlk/blob/master/LICENSE-AGPL3
+#
+
+[worldserver]
+
+###################################################################################################
+# blAIne-compAInion
+###################################################################################################
+#
+#    CompAInion.Enable
+#        Description: Enable the blAIne-compAInion milestone 0.1 summon and dismiss commands.
+#        Default:     0 - Disabled
+#                     1 - Enabled
+#
+
+CompAInion.Enable = 1
