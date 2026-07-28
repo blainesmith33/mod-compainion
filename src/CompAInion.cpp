@@ -4,8 +4,11 @@
 
 #include "AllCreatureScript.h"
 #include "Chat.h"
+#include "CombatManager.h"
 #include "CommandScript.h"
 #include "Config.h"
+#include "GameTime.h"
+#include "Log.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "PassiveAI.h"
@@ -13,9 +16,11 @@
 #include "Player.h"
 #include "PlayerScript.h"
 #include "ScriptMgr.h"
+#include "StringFormat.h"
 #include "TemporarySummon.h"
 #include <algorithm>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 namespace
@@ -64,6 +69,17 @@ public:
     {
         return std::clamp(
             sConfigMgr->GetOption<float>("CompAInion.MaxAssistDistance", 60.0f), 5.0f, 100.0f);
+    }
+
+    bool IsDiagnosticLoggingEnabled() const
+    {
+        return sConfigMgr->GetOption<bool>("CompAInion.DiagnosticLogging", false);
+    }
+
+    uint32 GetDiagnosticLogInterval() const
+    {
+        return std::clamp(
+            sConfigMgr->GetOption<uint32>("CompAInion.DiagnosticLogInterval", 2000), 500u, 10000u);
     }
 
     CompAInionSummonResult Summon(Player* player)
@@ -125,10 +141,11 @@ public:
             return false;
 
         follower.SetOwnerGUID(owner.GetGUID());
+        follower.SetUnitFlag(UNIT_FLAG_PLAYER_CONTROLLED);
         follower.SetFaction(owner.GetFaction());
         follower.SetReactState(REACT_PASSIVE);
         follower.SetImmuneToAll(false);
-        follower.RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_PACIFIED);
+        follower.RemoveUnitFlag(UNIT_FLAG_PACIFIED);
         follower.SetNoCallForHelp(true);
         follower.SetNoCallAssistance(true);
         ApplyScaling(follower, owner, true);
@@ -313,7 +330,9 @@ private:
 struct npc_compainion_follower : public NullCreatureAI
 {
     explicit npc_compainion_follower(Creature* creature)
-        : NullCreatureAI(creature), _state(CombatState::Following), _combatCheckTimer(0)
+        : NullCreatureAI(creature), _state(CombatState::Following), _combatCheckTimer(0),
+          _updateCount(0), _attackStartCount(0), _attackAcceptedCount(0), _chaseStartCount(0),
+          _meleePathCount(0), _lastDiagnosticTime(0)
     {
     }
 
@@ -327,6 +346,7 @@ struct npc_compainion_follower : public NullCreatureAI
         }
 
         me->RemoveUnitFlag(UNIT_FLAG_PACIFIED);
+        LogSummonState(*owner);
     }
 
     void JustDied(Unit* /*killer*/) override
@@ -348,22 +368,71 @@ struct npc_compainion_follower : public NullCreatureAI
 
     void AttackStart(Unit* target) override
     {
+        ++_attackStartCount;
         Player* owner = CompAInionMgr::Instance().GetValidOwner(*me);
-        if (!owner || !IsOwnerCombatTarget(*owner, target) || !me->CanCreatureAttack(target))
+        bool ownerEligible = owner && IsOwnerCombatTarget(*owner, target);
+        bool canCreatureAttack = ownerEligible && me->CanCreatureAttack(target);
+
+        if (IsDiagnosticsEnabled())
+        {
+            LOG_INFO("module",
+                "[CompAInionDiag] event=AttackStart.enter follower={} target={} ownerResolved={} "
+                "owner={} ownerEligible={} canCreatureAttack={} count={}",
+                GuidText(me), GuidText(target), Pass(owner != nullptr), GuidText(owner),
+                Pass(ownerEligible), Pass(canCreatureAttack), _attackStartCount);
+        }
+
+        if (!owner || !ownerEligible || !canCreatureAttack)
+        {
+            if (IsDiagnosticsEnabled())
+                LOG_INFO("module",
+                    "[CompAInionDiag] event=AttackStart.reject follower={} target={} reason={}",
+                    GuidText(me), GuidText(target),
+                    GetRejectionReason(owner, target, ownerEligible, canCreatureAttack));
             return;
+        }
 
         if (me->GetVictim() != target)
             StopCombatAndFollow(*owner);
 
         me->SetNoCallAssistance(true);
-        if (!me->Attack(target, true) && me->GetVictim() != target)
+        bool attackAccepted = me->Attack(target, true);
+        if (!attackAccepted && me->GetVictim() != target)
+        {
+            if (IsDiagnosticsEnabled())
+                LOG_INFO("module",
+                    "[CompAInionDiag] event=AttackStart.attack_reject follower={} target={} "
+                    "attackReturn={} victim={} engaged={} inCombat={}",
+                    GuidText(me), GuidText(target), Pass(attackAccepted), GuidText(me->GetVictim()),
+                    Pass(me->IsEngaged()), Pass(me->IsInCombat()));
             return;
+        }
 
+        ++_attackAcceptedCount;
         me->SetAssistanceTimer(0);
         me->SetNoCallAssistance(true);
         me->GetMotionMaster()->Clear(false);
         me->GetMotionMaster()->MoveChase(target);
+        ++_chaseStartCount;
         _state = CombatState::Assisting;
+
+        if (IsDiagnosticsEnabled())
+        {
+            bool updateVictimWouldReturn = WouldUpdateVictimReturn();
+            bool updateVictimWouldStopAttack = me->HasReactState(REACT_PASSIVE) &&
+                me->IsEngaged() && me->IsInCombat() && me->GetVictim();
+            LOG_INFO("module",
+                "[CompAInionDiag] event=AttackStart.after follower={} target={} attackReturn={} "
+                "victim={} engaged={} inCombat={} react={} flags={} pacified={} motion={} "
+                "chaseStarted={} updateVictimCalled=NO updateVictimResult=NOT_CALLED "
+                "updateVictimWouldReturn={} updateVictimWouldStopAttack={}",
+                GuidText(me), GuidText(target), Pass(attackAccepted), GuidText(me->GetVictim()),
+                Pass(me->IsEngaged()), Pass(me->IsInCombat()), uint32(me->GetReactState()),
+                uint32(me->GetUnitFlags()), Pass(me->HasUnitFlag(UNIT_FLAG_PACIFIED)),
+                uint32(me->GetMotionMaster()->GetCurrentMovementGeneratorType()),
+                Pass(me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE),
+                Pass(updateVictimWouldReturn), Pass(updateVictimWouldStopAttack));
+        }
     }
 
     void EnterEvadeMode(EvadeReason /*why*/) override
@@ -376,6 +445,7 @@ struct npc_compainion_follower : public NullCreatureAI
 
     void UpdateAI(uint32 diff) override
     {
+        ++_updateCount;
         if (_combatCheckTimer > diff)
         {
             _combatCheckTimer -= diff;
@@ -383,9 +453,11 @@ struct npc_compainion_follower : public NullCreatureAI
         }
 
         _combatCheckTimer = CompAInionMgr::Instance().GetCombatCheckInterval();
+        Player* rawOwner = GetSummonerPlayer();
         Player* owner = CompAInionMgr::Instance().GetValidOwner(*me);
         if (!owner)
         {
+            LogMissingOwner(rawOwner);
             CompAInionMgr::Instance().RemoveFollower(*me);
             return;
         }
@@ -394,13 +466,21 @@ struct npc_compainion_follower : public NullCreatureAI
             me->SetFaction(owner->GetFaction());
 
         Unit* target = GetOwnerCombatTarget(*owner);
-        if (target && IsOwnerCombatTarget(*owner, target) && me->CanCreatureAttack(target))
+        bool ownerEligible = target && IsOwnerCombatTarget(*owner, target);
+        bool canCreatureAttack = ownerEligible && me->CanCreatureAttack(target);
+        LogDecision(*owner, target, ownerEligible, canCreatureAttack);
+
+        if (ownerEligible && canCreatureAttack)
         {
             if (me->GetVictim() != target)
                 AttackStart(target);
 
             if (me->GetVictim() == target)
+            {
+                ++_meleePathCount;
+                LogMeleeState(*owner, *target);
                 DoMeleeAttackIfReady();
+            }
             return;
         }
 
@@ -414,6 +494,333 @@ private:
         Following,
         Assisting
     };
+
+    static char const* Pass(bool value)
+    {
+        return value ? "PASS" : "FAIL";
+    }
+
+    static std::string GuidText(Unit const* unit)
+    {
+        return unit ? unit->GetGUID().ToString() : "none";
+    }
+
+    static char const* UnitTypeText(Unit const* unit)
+    {
+        if (!unit)
+            return "none";
+        if (unit->IsPlayer())
+            return "player";
+        if (unit->IsCreature())
+            return "creature";
+        return "unit";
+    }
+
+    bool IsDiagnosticsEnabled() const
+    {
+        return CompAInionMgr::Instance().IsDiagnosticLoggingEnabled();
+    }
+
+    Player* GetSummonerPlayer() const
+    {
+        TempSummon* summon = me->ToTempSummon();
+        Unit* owner = summon ? summon->GetSummonerUnit() : nullptr;
+        return owner ? owner->ToPlayer() : nullptr;
+    }
+
+    bool IsOwnerAttacker(Player const& owner, Unit const* target) const
+    {
+        if (!target)
+            return false;
+
+        return owner.getAttackers().find(const_cast<Unit*>(target)) != owner.getAttackers().end();
+    }
+
+    bool IsOwnerCombatReference(Player const& owner, Unit const* target, bool pvp) const
+    {
+        if (!target)
+            return false;
+
+        CombatManager const& combatManager = owner.GetCombatManager();
+        if (pvp)
+            return combatManager.GetPvPCombatRefs().find(target->GetGUID()) !=
+                combatManager.GetPvPCombatRefs().end();
+
+        return combatManager.GetPvECombatRefs().find(target->GetGUID()) !=
+            combatManager.GetPvECombatRefs().end();
+    }
+
+    std::string GetOwnerAttackers(Player const& owner) const
+    {
+        std::string result;
+        for (Unit const* attacker : owner.getAttackers())
+        {
+            if (!result.empty())
+                result += ",";
+            result += GuidText(attacker);
+        }
+
+        return result.empty() ? "none" : result;
+    }
+
+    std::string GetOwnerCombatReferences(Player const& owner, bool pvp) const
+    {
+        std::string result;
+        CombatManager const& combatManager = owner.GetCombatManager();
+
+        if (pvp)
+        {
+            for (auto const& [guid, reference] : combatManager.GetPvPCombatRefs())
+            {
+                Unit* other = reference->GetOther(&owner);
+                if (!result.empty())
+                    result += ",";
+                result += Acore::StringFormat(
+                    "{}(other={},suppressed={})", guid.ToString(), GuidText(other),
+                    reference->IsSuppressedFor(&owner) ? "yes" : "no");
+            }
+        }
+        else
+        {
+            for (auto const& [guid, reference] : combatManager.GetPvECombatRefs())
+            {
+                Unit* other = reference->GetOther(&owner);
+                if (!result.empty())
+                    result += ",";
+                result += Acore::StringFormat(
+                    "{}(other={},suppressed={})", guid.ToString(), GuidText(other),
+                    reference->IsSuppressedFor(&owner) ? "yes" : "no");
+            }
+        }
+
+        return result.empty() ? "none" : result;
+    }
+
+    std::string GetRejectionReason(Player const* owner, Unit const* target,
+        bool ownerEligible, bool canCreatureAttack) const
+    {
+        if (!owner)
+            return "owner_resolution_failed";
+        if (!owner->IsAlive())
+            return "owner_dead";
+        if (!target)
+        {
+            if (!owner->IsInCombat())
+                return "owner_not_in_combat";
+            if (owner->GetSelectedUnit() && !owner->IsInCombatWith(owner->GetSelectedUnit()))
+                return "selected_target_not_directly_engaged_and_no_direct_victim";
+            return "no_direct_selected_or_victim_target";
+        }
+        if (target == me)
+            return "candidate_is_follower";
+        if (target == owner)
+            return "candidate_is_owner";
+        if (!target->IsAlive())
+            return "candidate_dead";
+        if (!target->IsInWorld())
+            return "candidate_not_in_world";
+        if (!owner->IsInCombat())
+            return "owner_not_in_combat";
+        if (!owner->IsInCombatWith(target))
+            return "candidate_not_directly_engaged_with_owner";
+        if (owner->FindMap() != target->FindMap())
+            return "owner_candidate_map_mismatch";
+        if (me->FindMap() != target->FindMap())
+            return "follower_candidate_map_mismatch";
+        if (!owner->InSamePhase(target))
+            return "owner_candidate_phase_mismatch";
+        if (!me->InSamePhase(target))
+            return "follower_candidate_phase_mismatch";
+        if (!owner->IsValidAttackTarget(target))
+            return "owner_legal_attack_failed";
+        if (!owner->CanSeeOrDetect(target))
+            return "owner_visibility_failed";
+        if (!me->CanSeeOrDetect(target))
+            return "follower_visibility_failed";
+
+        float maxAssistDistance = CompAInionMgr::Instance().GetMaxAssistDistance();
+        if (!owner->IsWithinDistInMap(target, maxAssistDistance))
+            return "owner_candidate_distance_failed";
+        if (!me->IsWithinDistInMap(owner, maxAssistDistance))
+            return "follower_owner_distance_failed";
+        if (!me->IsWithinDistInMap(target, maxAssistDistance))
+            return "follower_candidate_distance_failed";
+        if (!owner->IsWithinLOSInMap(target))
+            return "owner_line_of_sight_failed";
+        if (!me->IsWithinLOSInMap(target))
+            return "follower_line_of_sight_failed";
+        if (!ownerEligible)
+            return "owner_target_eligibility_failed";
+        if (!me->IsValidAttackTarget(target))
+            return "follower_legal_attack_failed";
+        if (!target->isInAccessiblePlaceFor(me))
+            return "candidate_inaccessible_for_follower";
+        if (!canCreatureAttack)
+            return "can_creature_attack_failed";
+        return "eligible";
+    }
+
+    bool WouldUpdateVictimReturn() const
+    {
+        if (!me->IsEngaged() || !me->IsAlive())
+            return false;
+        if (me->IsCharmed())
+            return me->GetVictim() != nullptr;
+        if (me->HasReactState(REACT_PASSIVE))
+            return me->IsInCombat();
+        return me->GetVictim() != nullptr;
+    }
+
+    void LogSummonState(Player const& owner)
+    {
+        if (!IsDiagnosticsEnabled())
+            return;
+
+        LOG_INFO("module",
+            "[CompAInionDiag] event=summoned follower={} owner={} ownerAlive={} react={} flags={} "
+            "pacified={} motion={} victim={}",
+            GuidText(me), GuidText(&owner), Pass(owner.IsAlive()), uint32(me->GetReactState()),
+            uint32(me->GetUnitFlags()), Pass(me->HasUnitFlag(UNIT_FLAG_PACIFIED)),
+            uint32(me->GetMotionMaster()->GetCurrentMovementGeneratorType()),
+            GuidText(me->GetVictim()));
+    }
+
+    void LogMissingOwner(Player const* rawOwner)
+    {
+        if (!IsDiagnosticsEnabled())
+            return;
+
+        LOG_INFO("module",
+            "[CompAInionDiag] event=UpdateAI.reject follower={} updates={} rawOwner={} "
+            "rawOwnerAlive={} ownerResolved=FAIL flags={} pacified={} motion={} victim={} "
+            "reason=owner_resolution_failed",
+            GuidText(me), _updateCount, GuidText(rawOwner),
+            Pass(rawOwner && rawOwner->IsAlive()), uint32(me->GetUnitFlags()),
+            Pass(me->HasUnitFlag(UNIT_FLAG_PACIFIED)),
+            uint32(me->GetMotionMaster()->GetCurrentMovementGeneratorType()),
+            GuidText(me->GetVictim()));
+    }
+
+    void LogDecision(Player const& owner, Unit const* target, bool ownerEligible,
+        bool canCreatureAttack)
+    {
+        if (!IsDiagnosticsEnabled())
+            return;
+
+        Unit* selected = owner.GetSelectedUnit();
+        Unit* victim = owner.GetVictim();
+        std::string reason = GetRejectionReason(&owner, target, ownerEligible, canCreatureAttack);
+        uint32 motion = uint32(me->GetMotionMaster()->GetCurrentMovementGeneratorType());
+        std::string signature = Acore::StringFormat(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            reason, GuidText(selected), GuidText(victim), GuidText(target),
+            owner.IsInCombat(), GuidText(me->GetVictim()), motion, uint32(me->GetUnitFlags()),
+            _state == CombatState::Assisting, canCreatureAttack);
+        uint32 now = GameTime::GetGameTimeMS().count();
+        bool stateChanged = signature != _lastDiagnosticSignature;
+        bool heartbeatDue = !_lastDiagnosticTime ||
+            getMSTimeDiff(_lastDiagnosticTime, now) >=
+                CompAInionMgr::Instance().GetDiagnosticLogInterval();
+        if (!stateChanged && !heartbeatDue)
+            return;
+
+        _lastDiagnosticSignature = std::move(signature);
+        _lastDiagnosticTime = now;
+
+        bool selectedDirect = selected && owner.IsInCombatWith(selected);
+        bool victimDirect = victim && owner.IsInCombatWith(victim);
+        bool sameOwnerMap = target && owner.FindMap() == target->FindMap();
+        bool sameFollowerMap = target && me->FindMap() == target->FindMap();
+        bool sameOwnerPhase = target && owner.InSamePhase(target);
+        bool sameFollowerPhase = target && me->InSamePhase(target);
+        bool ownerVisible = target && owner.CanSeeOrDetect(target);
+        bool followerVisible = target && me->CanSeeOrDetect(target);
+        bool ownerLos = sameOwnerMap && owner.IsWithinLOSInMap(target);
+        bool followerLos = sameFollowerMap && me->IsWithinLOSInMap(target);
+        bool accessible = sameFollowerMap && target->isInAccessiblePlaceFor(me);
+        bool ownerLegal = target && owner.IsValidAttackTarget(target);
+        bool followerLegal = target && me->IsValidAttackTarget(target);
+        bool ownerHostile = target && owner.IsHostileTo(target);
+        bool followerHostile = target && me->IsHostileTo(target);
+        float ownerDistance = sameOwnerMap ? owner.GetDistance(target) : -1.0f;
+        float followerDistance = sameFollowerMap ? me->GetDistance(target) : -1.0f;
+        float followerOwnerDistance = me->FindMap() == owner.FindMap() ?
+            me->GetDistance(&owner) : -1.0f;
+        uint32 targetEntry = target && target->IsCreature() ? target->ToCreature()->GetEntry() : 0;
+
+        LOG_INFO("module",
+            "[CompAInionDiag] event=UpdateAI follower={} updates={} ownerResolved=PASS owner={} "
+            "ownerAlive={} ownerCombat={} selected={} selectedDirect={} victim={} victimDirect={} "
+            "currentVictim={} state={} react={} flags={} pacified={} motion={}",
+            GuidText(me), _updateCount, GuidText(&owner), Pass(owner.IsAlive()),
+            Pass(owner.IsInCombat()), GuidText(selected), Pass(selectedDirect), GuidText(victim),
+            Pass(victimDirect), GuidText(me->GetVictim()),
+            _state == CombatState::Assisting ? "assisting" : "following",
+            uint32(me->GetReactState()), uint32(me->GetUnitFlags()),
+            Pass(me->HasUnitFlag(UNIT_FLAG_PACIFIED)), motion);
+        LOG_INFO("module",
+            "[CompAInionDiag] event=owner_relations owner={} attackers=[{}] pveRefs=[{}] pvpRefs=[{}]",
+            GuidText(&owner), GetOwnerAttackers(owner), GetOwnerCombatReferences(owner, false),
+            GetOwnerCombatReferences(owner, true));
+        LOG_INFO("module",
+            "[CompAInionDiag] event=candidate follower={} candidate={} type={} entry={} "
+            "isSelected={} isVictim={} isAttacker={} isPveRef={} isPvpRef={} direct={} "
+            "ownerHostile={} followerHostile={} ownerLegal={} followerLegal={} alive={} inWorld={}",
+            GuidText(me), GuidText(target), UnitTypeText(target), targetEntry,
+            Pass(target && target == selected), Pass(target && target == victim),
+            Pass(IsOwnerAttacker(owner, target)), Pass(IsOwnerCombatReference(owner, target, false)),
+            Pass(IsOwnerCombatReference(owner, target, true)),
+            Pass(target && owner.IsInCombatWith(target)), Pass(ownerHostile),
+            Pass(followerHostile), Pass(ownerLegal), Pass(followerLegal),
+            Pass(target && target->IsAlive()), Pass(target && target->IsInWorld()));
+        LOG_INFO("module",
+            "[CompAInionDiag] event=predicates candidate={} ownerMap={} followerMap={} "
+            "ownerPhase={} followerPhase={} ownerVisible={} followerVisible={} ownerLOS={} "
+            "followerLOS={} accessible={} ownerDistance={:.2f} followerDistance={:.2f} "
+            "followerOwnerDistance={:.2f} ownerEligible={} canCreatureAttack={}",
+            GuidText(target), Pass(sameOwnerMap), Pass(sameFollowerMap), Pass(sameOwnerPhase),
+            Pass(sameFollowerPhase), Pass(ownerVisible), Pass(followerVisible), Pass(ownerLos),
+            Pass(followerLos), Pass(accessible), ownerDistance, followerDistance,
+            followerOwnerDistance, Pass(ownerEligible), Pass(canCreatureAttack));
+        LOG_INFO("module",
+            "[CompAInionDiag] event=decision follower={} candidate={} result={} reason={} "
+            "attackStartCount={} attackAcceptedCount={} chaseStartCount={} meleePathCount={} "
+            "updateVictimCalled=NO updateVictimResult=NOT_CALLED updateVictimWouldReturn={}",
+            GuidText(me), GuidText(target), reason == "eligible" ? "ENGAGE" : "REJECT", reason,
+            _attackStartCount, _attackAcceptedCount, _chaseStartCount, _meleePathCount,
+            Pass(WouldUpdateVictimReturn()));
+    }
+
+    void LogMeleeState(Player const& owner, Unit const& target)
+    {
+        if (!IsDiagnosticsEnabled())
+            return;
+
+        bool meleeRange = me->IsWithinMeleeRange(&target);
+        bool attackReady = me->isAttackReady();
+        bool casting = me->HasUnitState(UNIT_STATE_CASTING);
+        uint32 motion = uint32(me->GetMotionMaster()->GetCurrentMovementGeneratorType());
+        std::string signature = Acore::StringFormat(
+            "melee|{}|{}|{}|{}|{}|{}", GuidText(&target), meleeRange, attackReady, casting,
+            motion, uint32(me->GetUnitFlags()));
+        uint32 now = GameTime::GetGameTimeMS().count();
+        bool stateChanged = signature != _lastMeleeSignature;
+        bool heartbeatDue = !_lastDiagnosticTime ||
+            getMSTimeDiff(_lastDiagnosticTime, now) >=
+                CompAInionMgr::Instance().GetDiagnosticLogInterval();
+        if (!stateChanged && !heartbeatDue)
+            return;
+
+        _lastMeleeSignature = std::move(signature);
+        LOG_INFO("module",
+            "[CompAInionDiag] event=melee follower={} owner={} target={} pathReached=PASS "
+            "meleeRange={} attackReady={} casting={} pacified={} victimMatches={} motion={} "
+            "chaseActive={} count={}",
+            GuidText(me), GuidText(&owner), GuidText(&target), Pass(meleeRange), Pass(attackReady),
+            Pass(casting), Pass(me->HasUnitFlag(UNIT_FLAG_PACIFIED)),
+            Pass(me->GetVictim() == &target), motion, Pass(motion == CHASE_MOTION_TYPE),
+            _meleePathCount);
+    }
 
     Unit* GetOwnerCombatTarget(Player& owner) const
     {
@@ -459,6 +866,14 @@ private:
 
     CombatState _state;
     uint32 _combatCheckTimer;
+    uint64 _updateCount;
+    uint64 _attackStartCount;
+    uint64 _attackAcceptedCount;
+    uint64 _chaseStartCount;
+    uint64 _meleePathCount;
+    uint32 _lastDiagnosticTime;
+    std::string _lastDiagnosticSignature;
+    std::string _lastMeleeSignature;
 };
 
 class CompAInionCreatureLifecycleScript : public AllCreatureScript

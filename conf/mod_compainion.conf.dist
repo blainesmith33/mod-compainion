@@ -60,3 +60,22 @@ CompAInion.ArmorPercent = 50
 #
 
 CompAInion.DamagePercent = 20
+
+#
+#    CompAInion.DiagnosticLogging
+#        Description: Enable temporary, rate-limited follower combat decision diagnostics.
+#        Default:     0 - Disabled
+#                     1 - Enabled
+#
+
+CompAInion.DiagnosticLogging = 0
+
+#
+#    CompAInion.DiagnosticLogInterval
+#        Description: Maximum milliseconds between unchanged diagnostic snapshots.
+#                     State changes and rejection changes are logged immediately.
+#        Range:       500-10000
+#        Default:     2000
+#
+
+CompAInion.DiagnosticLogInterval = 2000
