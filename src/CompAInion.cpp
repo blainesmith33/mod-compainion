@@ -14,6 +14,7 @@
 #include "PlayerScript.h"
 #include "ScriptMgr.h"
 #include "TemporarySummon.h"
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 
@@ -53,12 +54,24 @@ public:
         return sConfigMgr->GetOption<bool>("CompAInion.Enable", true);
     }
 
+    uint32 GetCombatCheckInterval() const
+    {
+        return std::clamp(
+            sConfigMgr->GetOption<uint32>("CompAInion.CombatCheckInterval", 250), 100u, 2000u);
+    }
+
+    float GetMaxAssistDistance() const
+    {
+        return std::clamp(
+            sConfigMgr->GetOption<float>("CompAInion.MaxAssistDistance", 60.0f), 5.0f, 100.0f);
+    }
+
     CompAInionSummonResult Summon(Player* player)
     {
         if (!IsEnabled())
             return CompAInionSummonResult::Disabled;
 
-        if (!IsUsablePlayer(player))
+        if (!IsUsablePlayer(player) || !player->IsAlive())
             return CompAInionSummonResult::InvalidPlayer;
 
         if (ResolveFollower(*player))
@@ -100,7 +113,8 @@ public:
 
     bool BindFollower(Creature& follower, Player& owner)
     {
-        if (!IsUsablePlayer(&owner) || !follower.IsInWorld() || follower.FindMap() != owner.FindMap())
+        if (!IsUsablePlayer(&owner) || !owner.IsAlive() || !follower.IsInWorld() ||
+            follower.FindMap() != owner.FindMap())
             return false;
 
         TempSummon* summon = follower.ToTempSummon();
@@ -113,24 +127,49 @@ public:
         follower.SetOwnerGUID(owner.GetGUID());
         follower.SetFaction(owner.GetFaction());
         follower.SetReactState(REACT_PASSIVE);
-        follower.SetImmuneToAll(true);
-        follower.SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_PACIFIED);
+        follower.SetImmuneToAll(false);
+        follower.RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_PACIFIED);
+        follower.SetNoCallForHelp(true);
+        follower.SetNoCallAssistance(true);
+        ApplyScaling(follower, owner, true);
         follower.GetMotionMaster()->Clear(false);
         follower.GetMotionMaster()->MoveFollow(
             &owner, PET_FOLLOW_DIST, MINI_PET_FOLLOW_ANGLE, MOTION_SLOT_CONTROLLED);
         return true;
     }
 
-    bool HasValidOwner(Creature& follower)
+    Player* GetValidOwner(Creature& follower)
     {
         TempSummon* summon = follower.ToTempSummon();
         if (!summon)
-            return false;
+            return nullptr;
 
         Unit* ownerUnit = summon->GetSummonerUnit();
         Player* owner = ownerUnit ? ownerUnit->ToPlayer() : nullptr;
-        return IsUsablePlayer(owner) && owner->FindMap() == follower.FindMap() &&
-            follower.GetOwnerGUID() == owner->GetGUID();
+        if (!IsUsablePlayer(owner) || !owner->IsAlive() || owner->FindMap() != follower.FindMap() ||
+            summon->GetSummonerGUID() != owner->GetGUID() ||
+            follower.GetOwnerGUID() != owner->GetGUID())
+            return nullptr;
+
+        return owner;
+    }
+
+    void UpdateFollowerScaling(Player* player)
+    {
+        if (!IsUsablePlayer(player))
+            return;
+
+        if (Creature* follower = ResolveFollower(*player))
+            ApplyScaling(*follower, *player, false);
+    }
+
+    void ForgetOwner(ObjectGuid ownerGuid)
+    {
+        if (!ownerGuid)
+            return;
+
+        std::lock_guard<std::mutex> lock(_mutex);
+        _followers.erase(ownerGuid);
     }
 
     void OnCreatureRemoved(Creature& creature)
@@ -166,6 +205,47 @@ private:
 
         TempSummon* summon = creature->ToTempSummon();
         return summon && summon->GetSummonerGUID() == ownerGuid;
+    }
+
+    static uint32 GetClampedPercent(char const* option, uint32 defaultValue)
+    {
+        return std::clamp(sConfigMgr->GetOption<uint32>(option, defaultValue), 1u, 100u);
+    }
+
+    static void ApplyScaling(Creature& follower, Player const& owner, bool restoreHealth)
+    {
+        float previousHealthPct = follower.GetHealthPct();
+        uint32 healthPercent = GetClampedPercent("CompAInion.HealthPercent", 50);
+        uint32 armorPercent = GetClampedPercent("CompAInion.ArmorPercent", 50);
+        uint32 damagePercent = GetClampedPercent("CompAInion.DamagePercent", 20);
+
+        follower.SetLevel(owner.GetLevel());
+
+        uint32 scaledHealth = std::max<uint32>(
+            1, uint32(float(owner.GetMaxHealth()) * float(healthPercent) / 100.0f));
+        follower.SetCreateHealth(scaledHealth);
+        follower.SetStatFlatModifier(UNIT_MOD_HEALTH, BASE_VALUE, float(scaledHealth));
+        follower.UpdateMaxHealth();
+        follower.SetHealth(restoreHealth
+                ? scaledHealth
+                : std::clamp(
+                    uint32(float(scaledHealth) * previousHealthPct / 100.0f), 1u, scaledHealth));
+
+        float scaledArmor = float(owner.GetArmor()) * float(armorPercent) / 100.0f;
+        follower.SetStatFlatModifier(UNIT_MOD_ARMOR, BASE_VALUE, scaledArmor);
+        follower.UpdateArmor();
+
+        float attackSpeed = std::max(1.0f, float(follower.GetAttackTime(BASE_ATTACK)) / 1000.0f);
+        float scaledMinDamage = std::max(
+            1.0f, owner.GetFloatValue(UNIT_FIELD_MINDAMAGE) * float(damagePercent) / 100.0f);
+        float scaledMaxDamage = std::max(
+            scaledMinDamage,
+            owner.GetFloatValue(UNIT_FIELD_MAXDAMAGE) * float(damagePercent) / 100.0f);
+
+        follower.SetStatFlatModifier(UNIT_MOD_ATTACK_POWER, BASE_VALUE, 0.0f);
+        follower.SetBaseWeaponDamage(BASE_ATTACK, MINDAMAGE, scaledMinDamage / attackSpeed);
+        follower.SetBaseWeaponDamage(BASE_ATTACK, MAXDAMAGE, scaledMaxDamage / attackSpeed);
+        follower.UpdateAttackPowerAndDamage();
     }
 
     Creature* ResolveFollower(Player& owner)
@@ -232,7 +312,10 @@ private:
 
 struct npc_compainion_follower : public NullCreatureAI
 {
-    explicit npc_compainion_follower(Creature* creature) : NullCreatureAI(creature), _ownerCheckTimer(1000) { }
+    explicit npc_compainion_follower(Creature* creature)
+        : NullCreatureAI(creature), _state(CombatState::Following), _combatCheckTimer(0)
+    {
+    }
 
     void IsSummonedBy(WorldObject* summoner) override
     {
@@ -246,21 +329,131 @@ struct npc_compainion_follower : public NullCreatureAI
         CompAInionMgr::Instance().RemoveFollower(*me);
     }
 
-    void UpdateAI(uint32 diff) override
+    void KilledUnit(Unit* /*victim*/) override
     {
-        if (_ownerCheckTimer > diff)
-        {
-            _ownerCheckTimer -= diff;
-            return;
-        }
+        if (Player* owner = CompAInionMgr::Instance().GetValidOwner(*me))
+            StopCombatAndFollow(*owner);
+    }
 
-        _ownerCheckTimer = 1000;
-        if (!CompAInionMgr::Instance().HasValidOwner(*me))
+    bool CanAIAttack(Unit const* target) const override
+    {
+        Player* owner = CompAInionMgr::Instance().GetValidOwner(*me);
+        return owner && IsOwnerCombatTarget(*owner, target);
+    }
+
+    void AttackStart(Unit* target) override
+    {
+        Player* owner = CompAInionMgr::Instance().GetValidOwner(*me);
+        if (!owner || !IsOwnerCombatTarget(*owner, target) || !me->CanCreatureAttack(target))
+            return;
+
+        if (me->GetVictim() != target)
+            StopCombatAndFollow(*owner);
+
+        me->SetNoCallAssistance(true);
+        if (!me->Attack(target, true) && me->GetVictim() != target)
+            return;
+
+        me->SetAssistanceTimer(0);
+        me->SetNoCallAssistance(true);
+        me->GetMotionMaster()->Clear(false);
+        me->GetMotionMaster()->MoveChase(target);
+        _state = CombatState::Assisting;
+    }
+
+    void EnterEvadeMode(EvadeReason /*why*/) override
+    {
+        if (Player* owner = CompAInionMgr::Instance().GetValidOwner(*me))
+            StopCombatAndFollow(*owner);
+        else
             CompAInionMgr::Instance().RemoveFollower(*me);
     }
 
+    void UpdateAI(uint32 diff) override
+    {
+        if (_combatCheckTimer > diff)
+        {
+            _combatCheckTimer -= diff;
+            return;
+        }
+
+        _combatCheckTimer = CompAInionMgr::Instance().GetCombatCheckInterval();
+        Player* owner = CompAInionMgr::Instance().GetValidOwner(*me);
+        if (!owner)
+        {
+            CompAInionMgr::Instance().RemoveFollower(*me);
+            return;
+        }
+
+        if (me->GetFaction() != owner->GetFaction())
+            me->SetFaction(owner->GetFaction());
+
+        Unit* target = GetOwnerCombatTarget(*owner);
+        if (target && IsOwnerCombatTarget(*owner, target) && me->CanCreatureAttack(target))
+        {
+            if (me->GetVictim() != target)
+                AttackStart(target);
+
+            if (me->GetVictim() == target)
+                DoMeleeAttackIfReady();
+            return;
+        }
+
+        if (_state == CombatState::Assisting || me->GetVictim() || me->IsInCombat())
+            StopCombatAndFollow(*owner);
+    }
+
 private:
-    uint32 _ownerCheckTimer;
+    enum class CombatState
+    {
+        Following,
+        Assisting
+    };
+
+    Unit* GetOwnerCombatTarget(Player& owner) const
+    {
+        if (!owner.IsInCombat())
+            return nullptr;
+
+        if (Unit* selectedTarget = owner.GetSelectedUnit())
+            if (owner.IsInCombatWith(selectedTarget))
+                return selectedTarget;
+
+        Unit* victim = owner.GetVictim();
+        return victim && owner.IsInCombatWith(victim) ? victim : nullptr;
+    }
+
+    bool IsOwnerCombatTarget(Player const& owner, Unit const* target) const
+    {
+        if (!target || target == me || target == &owner || !target->IsAlive() ||
+            !target->IsInWorld() || !owner.IsInCombat() || !owner.IsInCombatWith(target) ||
+            owner.FindMap() != target->FindMap() || me->FindMap() != target->FindMap() ||
+            !owner.InSamePhase(target) || !me->InSamePhase(target) ||
+            !owner.IsValidAttackTarget(target) || !owner.CanSeeOrDetect(target) ||
+            !me->CanSeeOrDetect(target))
+            return false;
+
+        float maxAssistDistance = CompAInionMgr::Instance().GetMaxAssistDistance();
+        return owner.IsWithinDistInMap(target, maxAssistDistance) &&
+            me->IsWithinDistInMap(&owner, maxAssistDistance) &&
+            me->IsWithinDistInMap(target, maxAssistDistance) &&
+            owner.IsWithinLOSInMap(target) && me->IsWithinLOSInMap(target);
+    }
+
+    void StopCombatAndFollow(Player& owner)
+    {
+        me->CombatStop(true);
+        me->GetThreatMgr().RemoveMeFromThreatLists();
+        me->GetThreatMgr().ClearAllThreat();
+        me->SetNoCallAssistance(true);
+        me->GetMotionMaster()->Clear(false);
+        me->GetMotionMaster()->MoveFollow(
+            &owner, PET_FOLLOW_DIST, MINI_PET_FOLLOW_ANGLE, MOTION_SLOT_CONTROLLED);
+        _state = CombatState::Following;
+    }
+
+    CombatState _state;
+    uint32 _combatCheckTimer;
 };
 
 class CompAInionCreatureLifecycleScript : public AllCreatureScript
@@ -280,16 +473,31 @@ class CompAInionPlayerScript : public PlayerScript
 public:
     CompAInionPlayerScript() : PlayerScript("CompAInionPlayerScript") { }
 
+    void OnPlayerJustDied(Player* player) override
+    {
+        CompAInionMgr::Instance().Dismiss(player);
+    }
+
+    void OnPlayerLevelChanged(Player* player, uint8 /*oldLevel*/) override
+    {
+        CompAInionMgr::Instance().UpdateFollowerScaling(player);
+    }
+
     void OnPlayerBeforeLogout(Player* player) override
     {
         CompAInionMgr::Instance().Dismiss(player);
     }
 
-    bool OnPlayerBeforeTeleport(Player* player, uint32 mapId, float /*x*/, float /*y*/, float /*z*/,
+    void OnPlayerLogout(Player* player) override
+    {
+        if (player)
+            CompAInionMgr::Instance().ForgetOwner(player->GetGUID());
+    }
+
+    bool OnPlayerBeforeTeleport(Player* player, uint32 /*mapId*/, float /*x*/, float /*y*/, float /*z*/,
         float /*orientation*/, uint32 /*options*/, Unit* /*target*/) override
     {
-        if (player && player->GetMapId() != mapId)
-            CompAInionMgr::Instance().Dismiss(player);
+        CompAInionMgr::Instance().Dismiss(player);
 
         return true;
     }

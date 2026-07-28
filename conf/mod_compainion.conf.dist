@@ -9,9 +9,54 @@
 ###################################################################################################
 #
 #    CompAInion.Enable
-#        Description: Enable the blAIne-compAInion milestone 0.1 summon and dismiss commands.
+#        Description: Enable the blAIne-compAInion milestone 0.2 summon, dismiss, and combat loop.
 #        Default:     0 - Disabled
 #                     1 - Enabled
 #
 
 CompAInion.Enable = 1
+
+#
+#    CompAInion.CombatCheckInterval
+#        Description: Milliseconds between owner target and combat-state checks.
+#        Range:       100-2000
+#        Default:     250
+#
+
+CompAInion.CombatCheckInterval = 250
+
+#
+#    CompAInion.MaxAssistDistance
+#        Description: Maximum distance in yards between the owner, companion, and assist target.
+#        Range:       5-100
+#        Default:     60
+#
+
+CompAInion.MaxAssistDistance = 60
+
+#
+#    CompAInion.HealthPercent
+#        Description: Companion maximum health as a percentage of owner maximum health.
+#        Range:       1-100
+#        Default:     50
+#
+
+CompAInion.HealthPercent = 50
+
+#
+#    CompAInion.ArmorPercent
+#        Description: Companion armor as a percentage of owner armor.
+#        Range:       1-100
+#        Default:     50
+#
+
+CompAInion.ArmorPercent = 50
+
+#
+#    CompAInion.DamagePercent
+#        Description: Companion melee damage as a percentage of owner main-hand melee damage.
+#        Range:       1-100
+#        Default:     20
+#
+
+CompAInion.DamagePercent = 20
