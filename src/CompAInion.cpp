@@ -321,7 +321,12 @@ struct npc_compainion_follower : public NullCreatureAI
     {
         Player* owner = summoner ? summoner->ToPlayer() : nullptr;
         if (!owner || !CompAInionMgr::Instance().BindFollower(*me, *owner))
+        {
             CompAInionMgr::Instance().RemoveFollower(*me);
+            return;
+        }
+
+        me->RemoveUnitFlag(UNIT_FLAG_PACIFIED);
     }
 
     void JustDied(Unit* /*killer*/) override
