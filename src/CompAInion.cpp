@@ -529,7 +529,7 @@ public:
         follower.RemoveUnitFlag(UNIT_FLAG_PACIFIED);
         follower.SetNoCallForHelp(true);
         follower.SetNoCallAssistance(true);
-        ApplyScaling(follower, owner, true);
+        ApplyScaling(follower, owner, true, false);
         ApplyLoadout(follower, record);
         follower.GetMotionMaster()->Clear(false);
         follower.GetMotionMaster()->MoveFollow(
@@ -559,7 +559,7 @@ public:
         if (!IsUsablePlayer(player))
             return;
         if (Creature* follower = ResolveFollower(*player))
-            ApplyScaling(*follower, *player, false);
+            ApplyScaling(*follower, *player, false, true);
     }
 
     void ForgetOwner(ObjectGuid ownerGuid)
@@ -618,11 +618,13 @@ private:
         return std::clamp(sConfigMgr->GetOption<uint32>(option, defaultValue), 1u, 100u);
     }
 
-    void ApplyScaling(Creature& follower, Player const& owner, bool restoreHealth) const
+    void ApplyScaling(Creature& follower, Player const& owner, bool restoreHealth,
+        bool showLevelChange) const
     {
         CompAInionConfig config = GetConfig();
         float previousHealthPct = follower.GetHealthPct();
-        follower.SetLevel(owner.GetLevel());
+        if (follower.GetLevel() != owner.GetLevel())
+            follower.SetLevel(owner.GetLevel(), showLevelChange);
 
         uint32 scaledHealth = std::max<uint32>(
             1, uint32(float(owner.GetMaxHealth()) * float(config.HealthPercent) / 100.0f));
@@ -1263,6 +1265,17 @@ class CompAInionPlayerScript : public PlayerScript
 {
 public:
     CompAInionPlayerScript() : PlayerScript("CompAInionPlayerScript") { }
+
+    void OnPlayerBeforeTempSummonInitStats(Player* player, TempSummon* summon,
+        uint32& /*duration*/) override
+    {
+        if (!player || !summon || summon->GetEntry() != COMPANION_ENTRY ||
+            summon->GetSummonerGUID() != player->GetGUID() ||
+            summon->GetScriptName() != COMPANION_AI_NAME)
+            return;
+
+        summon->SetLevel(player->GetLevel(), false);
+    }
 
     void OnPlayerJustDied(Player* player) override
     {
