@@ -4,6 +4,26 @@
 stance foundation for one active companion per player on AzerothCore WotLK
 3.3.5a.
 
+## Verified milestone 0.3A state
+
+Manual in-game testing has verified:
+
+- one persistent companion record per player, with a stable companion ID,
+  owner character GUID, and roster-slot foundation;
+- summon, follow, duplicate-summon rejection, and dismissal;
+- owner-bound combat assistance with basic melee damage;
+- Passive, Defensive, and Aggressive stance behavior;
+- explicit Attack and Follow/recall commands;
+- stance persistence across dismissal and resummoning;
+- separate role, combat-profile, and loadout foundations; and
+- silent initialization at the owner's current level. The earlier false
+  level-up animation is verified fixed across repeated summon/dismiss cycles,
+  including after restarting the client.
+
+Diagnostic logging is configuration-controlled and disabled by default. These
+results establish the milestone's core behavior but do not represent exhaustive
+testing of every lifecycle edge case.
+
 ## Persistent model
 
 Per-character companion state is stored in the characters database table
@@ -55,8 +75,11 @@ overrides the suppression.
 
 ## Commands
 
-- `.cs` / `.compainion summon`
-- `.cd` / `.compainion dismiss`
+- `.cs`
+- `.cd`
+- `.compainion`
+- `.compainion summon`
+- `.compainion dismiss`
 - `.compainion stance`
 - `.compainion stance passive`
 - `.compainion stance defensive`
@@ -110,8 +133,14 @@ database independently of that updater.
 
 ## Current limitations
 
-Milestone 0.3A still provides one companion, one `basic-melee` DPS profile, and
-one empty baseline loadout. It does not provide a party, multiple roster
-entries, role switching, Tank or Healer behavior, class ability kits,
-spell/resource systems, inventory, appearance selection, addon UI, or LLM
-integration.
+- Only one companion may be active per player.
+- Only the `basic-melee` DPS combat profile is implemented.
+- Tank and Healer behavior are not implemented.
+- Melee, ranged-physical, and ranged-caster DPS profile selection is not
+  implemented.
+- Class ability kits, weapons, equipment management, and progression are not
+  implemented.
+- There is no full AI party.
+- There is no addon interface.
+- Persistent custom companion naming is not implemented.
+- Not every lifecycle edge case has been exhaustively verified.
