@@ -9,7 +9,7 @@
 ###################################################################################################
 #
 #    CompAInion.Enable
-#        Description: Enable the blAIne-compAInion milestone 0.2 summon, dismiss, and combat loop.
+#        Description: Enable the blAIne-compAInion summon, persistence, stance, and combat systems.
 #        Default:     0 - Disabled
 #                     1 - Enabled
 #
@@ -33,6 +33,36 @@ CompAInion.CombatCheckInterval = 250
 #
 
 CompAInion.MaxAssistDistance = 60
+
+#
+#    CompAInion.AggressiveAcquisitionRadius
+#        Description: Radius in yards in which Aggressive stance may autonomously acquire a
+#                     hostile target. Aggressive must be selected explicitly.
+#        Range:       5-40
+#        Default:     15
+#
+
+CompAInion.AggressiveAcquisitionRadius = 15
+
+#
+#    CompAInion.OwnerLeashDistance
+#        Description: Maximum distance in yards the companion may remain in combat from its owner.
+#        Range:       10-100
+#        Default:     40
+#
+
+CompAInion.OwnerLeashDistance = 40
+
+#
+#    CompAInion.RecallSuppressionMs
+#        Description: Milliseconds after .compainion follow during which Defensive and Aggressive
+#                     automatic target acquisition is suppressed. An explicit attack command
+#                     overrides this suppression.
+#        Range:       500-30000
+#        Default:     5000
+#
+
+CompAInion.RecallSuppressionMs = 5000
 
 #
 #    CompAInion.HealthPercent
@@ -63,19 +93,9 @@ CompAInion.DamagePercent = 20
 
 #
 #    CompAInion.DiagnosticLogging
-#        Description: Enable temporary, rate-limited follower combat decision diagnostics.
+#        Description: Enable state-transition-only follower combat decision diagnostics.
 #        Default:     0 - Disabled
 #                     1 - Enabled
 #
 
 CompAInion.DiagnosticLogging = 0
-
-#
-#    CompAInion.DiagnosticLogInterval
-#        Description: Maximum milliseconds between unchanged diagnostic snapshots.
-#                     State changes and rejection changes are logged immediately.
-#        Range:       500-10000
-#        Default:     2000
-#
-
-CompAInion.DiagnosticLogInterval = 2000
